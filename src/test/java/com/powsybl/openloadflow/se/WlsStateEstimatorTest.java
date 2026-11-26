@@ -8,6 +8,7 @@
 package com.powsybl.openloadflow.se;
 
 import com.powsybl.commons.PowsyblException;
+import com.powsybl.commons.report.ReportNode;
 import com.powsybl.ieeecdf.converter.IeeeCdfNetworkFactory;
 import com.powsybl.iidm.network.Line;
 import com.powsybl.iidm.network.Network;
@@ -34,11 +35,13 @@ import com.powsybl.openloadflow.equations.JacobianMatrix;
 import com.powsybl.openloadflow.network.FirstSlackBusSelector;
 import com.powsybl.openloadflow.network.LfBranch;
 import com.powsybl.openloadflow.network.LfBus;
+import com.powsybl.openloadflow.network.LfDcBus;
 import com.powsybl.openloadflow.network.LfNetwork;
 import com.powsybl.openloadflow.network.LfNetworkParameters;
 import com.powsybl.openloadflow.network.impl.Networks;
 import com.powsybl.openloadflow.network.util.PreviousValueVoltageInitializer;
 import com.powsybl.openloadflow.network.util.UniformValueVoltageInitializer;
+import com.powsybl.openloadflow.network.util.VoltageInitializer;
 import com.powsybl.openloadflow.se.solver.GainFactorization;
 import com.powsybl.openloadflow.se.solver.LuGainFactorization;
 import com.powsybl.openloadflow.se.solver.WlsParameters;
@@ -55,7 +58,10 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.Random;
+import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -212,6 +218,16 @@ class WlsStateEstimatorTest {
                 () -> LfMeasurement.of(AcEquationType.BRANCH_TARGET_P1, bus, 0, 0.01));
         assertThrows(IllegalArgumentException.class,
                 () -> LfMeasurement.of(AcEquationType.BUS_TARGET_V, branch, 0, 0.01));
+    }
+
+    @Test
+    void refusesAReadingThatIsNotAFiniteNumber() {
+        LfBus bus = lfNetwork.getBuses().get(0);
+
+        assertThrows(IllegalArgumentException.class,
+                () -> LfMeasurement.of(AcEquationType.BUS_TARGET_V, bus, Double.NaN, 0.01));
+        assertThrows(IllegalArgumentException.class,
+                () -> LfMeasurement.of(AcEquationType.BUS_TARGET_V, bus, Double.POSITIVE_INFINITY, 0.01));
     }
 
     @Test
@@ -641,7 +657,7 @@ class WlsStateEstimatorTest {
     }
 
     @Test
-    void callsAMeasurementSetThatDoesNotDetermineTheStateUnobservable() {
+    void callsAMeasurementSetThatDeterminesNothingUnobservable() {
         LfBranch branch = branchAtTheReferenceBus();
         // one flow reading against three unknowns: a voltage at either end and the angle at the far one
         List<LfMeasurement> measurements = List.of(
@@ -649,16 +665,12 @@ class WlsStateEstimatorTest {
 
         WlsResult result = estimateFromFlat(measurements);
 
-        assertEquals(WlsResult.Status.UNOBSERVABLE, result.getStatus(),
-                "a rank deficient gain matrix is what an underdetermined measurement set looks like");
-        assertTrue(result.getStatusText().contains("does not determine the state"), result.getStatusText());
-        assertEquals(0, result.getIterationCount(), "no state update was applied before the run stopped");
-        assertTrue(Double.isNaN(busResult(result, branch.getBus1().getId()).vStandardDeviation()),
-                "without a decomposition there is no accuracy to report");
-        WlsResult.MeasurementResult reading = result.getMeasurementResults().get(0);
-        assertTrue(Double.isNaN(reading.normalizedResidual()), "nor any residual that can be tested");
-        assertTrue(Double.isNaN(reading.redundancy()));
-        assertFalse(reading.isCritical(), "a redundancy nobody could compute is unknown, not zero");
+        assertEquals(WlsResult.Status.UNOBSERVABLE, result.getStatus());
+        assertTrue(result.getStatusText().contains("0 of 14 buses"), result.getStatusText());
+        assertEquals(0, result.getIterationCount(), "where the readings are already says so, and nothing is solved");
+        assertTrue(result.getBusResults().isEmpty(), "no bus carries an estimate");
+        assertTrue(result.getMeasurementResults().isEmpty(), "and no reading took part in one");
+        assertFalse(result.getObservability().isRelevant(0));
     }
 
     private LfBranch branchAtTheReferenceBus() {
@@ -670,13 +682,13 @@ class WlsStateEstimatorTest {
     }
 
     @Test
-    void callsReadingsThatReachNoAngleReferenceUnobservable() {
+    void estimatesAnIslandThatDoesNotHoldTheReferenceBus() {
         LfBranch branch = lfNetwork.getBranches().stream()
                 .filter(b -> b.getBus1() != null && b.getBus2() != null)
                 .filter(b -> !b.getBus1().isReference() && !b.getBus2().isReference())
                 .findFirst()
                 .orElseThrow();
-        // enough to settle both voltages and the angle between them, with nothing to count the angles from
+        // enough to settle both voltages and the angle between them, away from the network's reference bus
         List<LfMeasurement> measurements = withNoiseFreeValues(List.of(
                 LfMeasurement.of(AcEquationType.BUS_TARGET_V, branch.getBus1(), 0, 0.004),
                 LfMeasurement.of(AcEquationType.BUS_TARGET_V, branch.getBus2(), 0, 0.004),
@@ -685,8 +697,16 @@ class WlsStateEstimatorTest {
 
         WlsResult result = estimateFromFlat(measurements);
 
-        assertEquals(WlsResult.Status.UNOBSERVABLE, result.getStatus());
-        assertTrue(result.getStatusText().contains("angle reference"), result.getStatusText());
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), result.getStatusText());
+        assertEquals(2, result.getBusResults().size(), "the two buses the readings determine, and no other");
+        assertEquals(1, result.getReferenceBusIds().size(), "the island counts its angles from a bus of its own");
+        LfBus first = branch.getBus1().getNum() < branch.getBus2().getNum() ? branch.getBus1() : branch.getBus2();
+        assertEquals(first.getId(), result.getReferenceBusIds().get(0));
+        double angle1 = busResult(result, branch.getBus1().getId()).angle();
+        double angle2 = busResult(result, branch.getBus2().getId()).angle();
+        assertEquals(Math.toDegrees(trueAngle[branch.getBus1().getNum()] - trueAngle[branch.getBus2().getNum()]), angle1 - angle2, 1e-6);
+        assertEquals(trueV[branch.getBus1().getNum()] * branch.getBus1().getNominalV(), busResult(result, branch.getBus1().getId()).v(), 1e-6);
+        assertEquals(List.of(branch.getId()), result.getBranchResults().stream().map(WlsResult.BranchResult::branchId).toList());
     }
 
     @Test
@@ -694,7 +714,308 @@ class WlsStateEstimatorTest {
         WlsResult result = estimateFromFlat(List.of());
 
         assertEquals(WlsResult.Status.UNOBSERVABLE, result.getStatus());
-        assertTrue(Double.isNaN(result.getBusResults().get(0).v()), "no reading, no estimate");
+        assertTrue(result.getBusResults().isEmpty(), "no reading, no estimate");
+    }
+
+    /** Every reading of the redundant set but those this predicate picks. */
+    private List<LfMeasurement> redundantSetWithout(Predicate<LfMeasurement> dropped) {
+        return describeRedundantMeterSet().stream().filter(dropped.negate()).toList();
+    }
+
+    private static boolean isAt(LfMeasurement measurement, LfBus bus) {
+        return measurement.element() == bus;
+    }
+
+    private static boolean isInjection(LfMeasurement measurement) {
+        return measurement.type() == AcEquationType.BUS_TARGET_P || measurement.type() == AcEquationType.BUS_TARGET_Q;
+    }
+
+    @Test
+    void findsTheWholeNetworkObservableUnderARedundantMeterSet() {
+        List<LfMeasurement> measurements = describeRedundantMeterSet();
+
+        LfObservability observability = ObservabilityAnalysis.analyse(lfNetwork, measurements, true);
+
+        assertTrue(observability.isFullyObservable());
+        assertEquals(1, observability.getIslands().size());
+        LfObservability.Island island = observability.getIslands().get(0);
+        assertEquals(LfObservability.IslandStatus.OBSERVABLE, island.status());
+        assertEquals(lfNetwork.getBuses().size(), island.busIds().size());
+        assertTrue(lfNetwork.getBusById(island.referenceBusId()).isReference(), "the island holds the network's reference bus and uses it");
+        assertTrue(observability.getUnobservableBranchIds().isEmpty());
+        for (int i = 0; i < measurements.size(); i++) {
+            assertTrue(observability.isRelevant(i));
+            assertEquals(Optional.of(true), observability.isRedundant(i), "every quantity of this set is read more than one way");
+        }
+    }
+
+    @Test
+    void callsCriticalTheReadingsTheEstimateLaterFindsCritical() {
+        List<LfMeasurement> measurements = withNoiseFreeValues(describeMinimalMeterSet());
+
+        WlsResult result = estimateFromFlat(measurements);
+
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), result.getStatusText());
+        LfObservability observability = ObservabilityAnalysis.analyse(lfNetwork, measurements, true);
+        for (int i = 0; i < measurements.size(); i++) {
+            assertEquals(Optional.of(false), observability.isRedundant(i),
+                    "the placement alone says what the gain matrix confirms: " + measurements.get(i).element().getId());
+            assertTrue(result.getMeasurementResults().get(i).isCritical());
+        }
+        assertTrue(result.getObservability().isRedundant(0).isEmpty(), "an estimate does not need the critical readings and leaves that search out");
+    }
+
+    @Test
+    void reachesABusWithoutAMeterThroughTheInjectionOfItsNeighbor() {
+        LfBranch stub = lfNetwork.getBranchById("L7-8-1");
+        LfBus end = stub.getBus2();
+        List<LfMeasurement> measurements = redundantSetWithout(m -> isAt(m, end) || m.element() == stub);
+
+        LfObservability observability = ObservabilityAnalysis.analyse(lfNetwork, measurements);
+
+        assertTrue(observability.isFullyObservable(),
+                "the injection at the near end less the flows read on its other branches is the flow to the far end");
+    }
+
+    @Test
+    void estimatesTheRestWhereAStubHasNoReadingToReachIt() {
+        LfBranch stub = lfNetwork.getBranchById("L7-8-1");
+        LfBus near = stub.getBus1();
+        LfBus end = stub.getBus2();
+        List<LfMeasurement> measurements = withNoiseFreeValues(
+                redundantSetWithout(m -> isAt(m, end) || m.element() == stub || isAt(m, near) && isInjection(m)));
+
+        WlsStateEstimator estimator = new WlsStateEstimator(lfNetwork, measurements);
+        WlsResult result = estimator.estimate();
+
+        LfObservability observability = result.getObservability();
+        assertFalse(observability.isFullyObservable());
+        assertEquals(List.of(stub.getId()), observability.getUnobservableBranchIds());
+        assertEquals(LfObservability.IslandStatus.NON_OBSERVABLE, observability.getIsland(end.getId()).orElseThrow().status());
+        assertEquals(List.of(end.getId()), observability.getIsland(end.getId()).orElseThrow().busIds());
+        assertEquals(13, observability.getIsland(near.getId()).orElseThrow().busIds().size());
+
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), result.getStatusText());
+        assertEquals(13, result.getBusResults().size());
+        assertTrue(result.getBusResults().stream().noneMatch(bus -> bus.busId().equals(end.getId())), "the stub end carries no estimate");
+        assertTrue(result.getBranchResults().stream().noneMatch(branch -> branch.branchId().equals(stub.getId())));
+        for (WlsResult.BusResult bus : result.getBusResults()) {
+            LfBus lfBus = lfNetwork.getBusById(bus.busId());
+            assertEquals(trueV[lfBus.getNum()] * lfBus.getNominalV(), bus.v(), 1e-6);
+        }
+        assertEquals(measurements.size() - (2 * 13 - 1), result.getDegreesOfFreedom());
+    }
+
+    @Test
+    void leavesOutAnInjectionThatReachesIntoAnUnobservedPart() {
+        LfBus hub = lfNetwork.getBranchById("L6-12-1").getBus1();
+        LfBus first = lfNetwork.getBranchById("L6-12-1").getBus2();
+        LfBus second = lfNetwork.getBranchById("L6-13-1").getBus2();
+        List<LfMeasurement> measurements = withNoiseFreeValues(describeAPairWithoutReadings());
+
+        WlsResult result = estimateFromFlat(measurements);
+
+        LfObservability observability = ObservabilityAnalysis.analyse(lfNetwork, measurements, true);
+        assertEquals(4, observability.getUnobservableBranchIds().size(), "the three branches into the pair and the one between them");
+        assertEquals(List.of(first.getId(), second.getId()), observability.getIsland(first.getId()).orElseThrow().busIds(),
+                "the two are reported as one stretch that is not observable");
+        for (int i = 0; i < measurements.size(); i++) {
+            // the injection at the hub faces two flows nobody can settle, so it says nothing about the island it sits in
+            boolean atTheEdge = isAt(measurements.get(i), hub) && isInjection(measurements.get(i));
+            assertEquals(!atTheEdge, observability.isRelevant(i));
+            assertEquals(atTheEdge, observability.isRedundant(i).isEmpty());
+        }
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), result.getStatusText());
+        assertEquals(12, result.getBusResults().size());
+        assertEquals(measurements.size() - 2, result.getMeasurementResults().size(), "the two readings left out are not reported on");
+        assertEquals(IntStream.range(0, measurements.size()).filter(observability::isRelevant).boxed().toList(),
+                result.getMeasurementResults().stream().map(WlsResult.MeasurementResult::readingIndex).toList(),
+                "each entry names the reading it reports on");
+        assertEquals(trueV[hub.getNum()] * hub.getNominalV(), busResult(result, hub.getId()).v(), 1e-6);
+    }
+
+    /** The redundant set without a reading at the two buses behind bus 6, and without an injection beyond them that would settle a flow into them. */
+    private List<LfMeasurement> describeAPairWithoutReadings() {
+        LfBus first = lfNetwork.getBranchById("L6-12-1").getBus2();
+        LfBus second = lfNetwork.getBranchById("L6-13-1").getBus2();
+        LfBus beyond = lfNetwork.getBranchById("L13-14-1").getBus2();
+        Predicate<LfMeasurement> touchesThePair = m -> isAt(m, first) || isAt(m, second)
+                || m.element() instanceof LfBranch branch && (first.getBranches().contains(branch) || second.getBranches().contains(branch));
+        return redundantSetWithout(touchesThePair.or(m -> isAt(m, beyond) && isInjection(m)));
+    }
+
+    @Test
+    void estimatesTheRestWhereAnUnobservedBusStartsWithoutAVoltage() {
+        LfBus unobserved = lfNetwork.getBranchById("L6-12-1").getBus2();
+        WlsStateEstimator estimator = new WlsStateEstimator(lfNetwork, withNoiseFreeValues(describeAPairWithoutReadings()));
+        // what a start taken from the network gives a bus the network holds no voltage for
+        VoltageInitializer flat = new UniformValueVoltageInitializer();
+        estimator.init(new VoltageInitializer() {
+            @Override
+            public void prepare(LfNetwork network, ReportNode reportNode) {
+                flat.prepare(network, reportNode);
+            }
+
+            @Override
+            public double getMagnitude(LfBus bus) {
+                return bus == unobserved ? Double.NaN : flat.getMagnitude(bus);
+            }
+
+            @Override
+            public double getAngle(LfBus bus) {
+                return flat.getAngle(bus);
+            }
+
+            @Override
+            public double getDcVoltage(LfDcBus dcBus) {
+                return flat.getDcVoltage(dcBus);
+            }
+        });
+
+        WlsResult result = estimator.estimate();
+
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), "a reading that is left out depends on a state that may hold anything: "
+                + result.getStatusText());
+        assertEquals(12, result.getBusResults().size());
+    }
+
+    @Test
+    void countsTheAngleOfABusThatIsAnIslandByItselfFromZero() {
+        LfBus bus = lfNetwork.getBuses().get(3);
+        List<LfMeasurement> measurements = withNoiseFreeValues(List.of(LfMeasurement.of(AcEquationType.BUS_TARGET_V, bus, 0, 0.004)));
+
+        WlsResult result = estimateFromFlat(measurements);
+
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), result.getStatusText());
+        assertEquals(List.of(bus.getId()), result.getReferenceBusIds());
+        assertEquals(1, result.getBusResults().size());
+        assertEquals(trueV[bus.getNum()] * bus.getNominalV(), result.getBusResults().get(0).v(), 1e-6);
+        assertEquals(0, result.getBusResults().get(0).angle(), "no reading involves its angle, and it is its own reference");
+    }
+
+    /** The three transformers between the high and the low voltage side of the 14 bus network, and the buses at their ends. */
+    private List<LfBranch> ties() {
+        return List.of(lfNetwork.getBranchById("T4-7-1"), lfNetwork.getBranchById("T4-9-1"), lfNetwork.getBranchById("T5-6-1"));
+    }
+
+    private List<LfMeasurement> describeTwoIslands() {
+        List<LfBranch> ties = ties();
+        return redundantSetWithout(m -> ties.contains(m.element())
+                || isInjection(m) && ties.stream().anyMatch(tie -> isAt(m, tie.getBus1()) || isAt(m, tie.getBus2())));
+    }
+
+    @Test
+    void estimatesTwoIslandsEachFromItsOwnReference() {
+        List<LfMeasurement> measurements = withNoiseFreeValues(describeTwoIslands());
+
+        WlsResult result = estimateFromFlat(measurements);
+
+        LfObservability observability = result.getObservability();
+        assertFalse(observability.isFullyObservable(), "every bus is determined, and the angle of one island against the other is not");
+        assertEquals(2, observability.getIslands().size());
+        assertTrue(observability.getIslands().stream().allMatch(island -> island.status() == LfObservability.IslandStatus.OBSERVABLE));
+        assertEquals(3, observability.getUnobservableBranchIds().size());
+
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), result.getStatusText());
+        assertEquals(14, result.getBusResults().size());
+        assertEquals(2, result.getReferenceBusIds().size());
+        assertEquals(0, result.getObjectiveFunctionValue(), 1e-12);
+        assertEquals(lfNetwork.getBranches().size() - 3, result.getBranchResults().size());
+        for (LfObservability.Island island : observability.getIslands()) {
+            double reference = trueAngle[lfNetwork.getBusById(island.referenceBusId()).getNum()];
+            for (String busId : island.busIds()) {
+                LfBus bus = lfNetwork.getBusById(busId);
+                assertEquals(trueV[bus.getNum()] * bus.getNominalV(), busResult(result, busId).v(), 1e-6);
+                assertEquals(Math.toDegrees(trueAngle[bus.getNum()] - reference), busResult(result, busId).angle(), 1e-6,
+                        "angles compare inside an island, from its reference");
+            }
+        }
+    }
+
+    /** The readings of two islands, with one reading at a bus of each of the given islands moved far enough to overflow its iteration. */
+    private List<LfMeasurement> twoIslandsWithAReadingSpoiled(int... islandNumbers) {
+        List<LfMeasurement> measurements = withNoiseFreeValues(describeTwoIslands());
+        List<LfObservability.Island> islands = ObservabilityAnalysis.analyse(lfNetwork, measurements).getIslands();
+        for (int number : islandNumbers) {
+            List<String> busIds = islands.get(number - 1).busIds();
+            List<LfMeasurement> exact = measurements;
+            int reading = IntStream.range(0, exact.size())
+                    .filter(i -> exact.get(i).element() instanceof LfBus bus && busIds.contains(bus.getId()))
+                    .findFirst()
+                    .orElseThrow();
+            measurements = moveOneReading(exact, reading, 1e300);
+        }
+        return measurements;
+    }
+
+    @Test
+    void estimatesTheOtherIslandWhereOneGivesNoEstimate() {
+        WlsResult result = estimateFromFlat(twoIslandsWithAReadingSpoiled(2));
+
+        assertEquals(List.of(WlsResult.Status.ESTIMATED, WlsResult.Status.FAILED),
+                result.getIslandResults().stream().map(WlsResult.IslandResult::status).toList(), "each island is solved on its own");
+        assertEquals(WlsResult.Status.ESTIMATED, result.getStatus(), "the estimate of the island that gave one stands");
+        assertTrue(result.getStatusText().contains("1 of 2 observable islands gave no estimate"), result.getStatusText());
+        LfObservability.Island sound = result.getObservability().getIslands().get(0);
+        assertEquals(sound.busIds(), result.getBusResults().stream().map(WlsResult.BusResult::busId).toList(), "and covers that island only");
+        assertEquals(List.of(sound.referenceBusId()), result.getReferenceBusIds());
+        assertEquals(0, result.getObjectiveFunctionValue(), 1e-12, "no reading of the other island is counted");
+        for (String busId : sound.busIds()) {
+            LfBus bus = lfNetwork.getBusById(busId);
+            assertEquals(trueV[bus.getNum()] * bus.getNominalV(), busResult(result, busId).v(), 1e-6);
+        }
+    }
+
+    @Test
+    void endsAsItsLargestIslandDidWhereNoIslandGivesAnEstimate() {
+        WlsResult result = estimateFromFlat(twoIslandsWithAReadingSpoiled(1, 2));
+
+        List<LfObservability.Island> islands = result.getObservability().getIslands();
+        LfObservability.Island largest = islands.get(0).busIds().size() >= islands.get(1).busIds().size() ? islands.get(0) : islands.get(1);
+        assertEquals(WlsResult.Status.FAILED, result.getStatus());
+        assertTrue(result.getStatusText().contains("2 of 2 observable islands gave no estimate"), result.getStatusText());
+        assertTrue(result.getStatusText().contains("island " + largest.number() + " with " + largest.busIds().size() + " buses"), result.getStatusText());
+        assertTrue(result.getBusResults().isEmpty());
+        assertTrue(result.getReferenceBusIds().isEmpty());
+    }
+
+    @Test
+    void estimatesNothingOfAPartlyObservableNetworkWhenToldToSkipIt() {
+        WlsStateEstimator estimator = new WlsStateEstimator(lfNetwork, withNoiseFreeValues(describeTwoIslands()));
+
+        WlsResult result = estimator.estimate(new WlsParameters(), UnobservablePolicy.SKIP_COMPONENT);
+
+        assertEquals(WlsResult.Status.UNOBSERVABLE, result.getStatus());
+        assertTrue(result.getStatusText().contains("2 observable islands"), result.getStatusText());
+        assertTrue(result.getBusResults().isEmpty());
+        assertEquals(2, result.getObservability().getIslands().size(), "what is observable is reported all the same");
+    }
+
+    @Test
+    void refusesAPartlyObservableNetworkWhenToldToThrow() {
+        WlsStateEstimator estimator = new WlsStateEstimator(lfNetwork, withNoiseFreeValues(describeTwoIslands()));
+        WlsParameters parameters = new WlsParameters();
+
+        PowsyblException refused = assertThrows(PowsyblException.class, () -> estimator.estimate(parameters, UnobservablePolicy.THROW));
+
+        assertTrue(refused.getMessage().contains("3 branches unobservable"), refused.getMessage());
+    }
+
+    @Test
+    void needsAVoltageReadingToSettleTheMagnitudesOfAnIsland() {
+        List<LfMeasurement> measurements = redundantSetWithout(m -> m.type() == AcEquationType.BUS_TARGET_V);
+
+        LfObservability observability = ObservabilityAnalysis.analyse(lfNetwork, measurements);
+
+        assertTrue(observability.getIslands().stream().noneMatch(island -> island.status() == LfObservability.IslandStatus.OBSERVABLE),
+                "flows and injections settle differences, and the analysis does not count on shunt admittance for the level");
+        assertEquals(1, observability.getIslands().size(), "buses that are not observable are reported as one stretch");
+
+        List<LfMeasurement> withOne = new ArrayList<>(measurements);
+        withOne.add(LfMeasurement.of(AcEquationType.BUS_TARGET_V, lfNetwork.getBuses().get(3), 1, 0.004));
+        LfObservability levelled = ObservabilityAnalysis.analyse(lfNetwork, withOne, true);
+        assertTrue(levelled.isFullyObservable());
+        assertEquals(Optional.of(false), levelled.isRedundant(withOne.size() - 1), "the one voltage reading cannot be spared");
     }
 
     @Test
@@ -850,6 +1171,8 @@ class WlsStateEstimatorTest {
                 "divergence must be caught rather than left to exhaust the iteration cap, was "
                         + result.getIterationCount());
         assertTrue(result.getStatusText().contains("diverging"), result.getStatusText());
+        assertTrue(result.getBusResults().isEmpty() && result.getBranchResults().isEmpty() && result.getMeasurementResults().isEmpty(),
+                "a run that failed has no state to report");
     }
 
     @Test
@@ -869,19 +1192,44 @@ class WlsStateEstimatorTest {
     }
 
     @Test
-    void callsAnUnobservableSetUnobservableWithDenseMatricesToo() {
-        LfBranch branch = branchAtTheReferenceBus();
-        List<LfMeasurement> measurements = List.of(
-                LfMeasurement.of(AcEquationType.branchTargetP(TwoSides.ONE), branch, 0.1, 0.01));
+    void namesAFailureOfNumbersWhereThePlacementIsSound() {
+        // the readings are placed to determine everything, and the solver reports a singular gain matrix all the same
+        WlsSolverFactory singular = new WlsSolverFactory() {
+            @Override
+            public String getName() {
+                return "SINGULAR";
+            }
 
-        // a dense decomposition is only carried out on the first solve, so the singular gain
-        // matrix surfaces somewhere else than with a sparse one, and must end the same way
-        WlsStateEstimator estimator = new WlsStateEstimator(lfNetwork, measurements, new DenseMatrixFactory());
-        estimator.init(new UniformValueVoltageInitializer());
+            @Override
+            public WlsSolver create(WlsProblem problem, JacobianMatrix<AcVariableType, AcEquationType> jacobian,
+                                    WlsParameters parameters) {
+                return new WlsSolver() {
+                    @Override
+                    public String getName() {
+                        return "SINGULAR";
+                    }
+
+                    @Override
+                    public WlsSolverResult run() {
+                        return new WlsSolverResult(WlsSolverStatus.SINGULAR_GAIN_MATRIX, "The gain matrix could not be decomposed", 0);
+                    }
+
+                    @Override
+                    public GainFactorization factorizeGain(Matrix scaledJacobian) {
+                        return new LuGainFactorization(scaledJacobian);
+                    }
+                };
+            }
+        };
+        WlsStateEstimator estimator = new WlsStateEstimator(lfNetwork,
+                withNoiseFreeValues(describeRedundantMeterSet()), new SparseMatrixFactory(), singular);
+
         WlsResult result = estimator.estimate();
 
         assertEquals(WlsResult.Status.UNOBSERVABLE, result.getStatus());
-        assertTrue(Double.isNaN(busResult(result, branch.getBus1().getId()).vStandardDeviation()));
+        assertTrue(result.getObservability().isFullyObservable());
+        assertTrue(result.getStatusText().contains("numerical"), result.getStatusText());
+        assertTrue(result.getBusResults().isEmpty(), "nothing was estimated");
     }
 
     @Test

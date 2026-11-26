@@ -42,14 +42,16 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * AC weighted-least-squares state estimator. It builds the measurement model of a set of readings
- * in the load flow's {@code EquationSystem}, hands the minimization to a {@link WlsSolver}, and
- * reports the state it ended on with the accuracy the readings allow.
+ * in the load flow's {@code EquationSystem}, asks {@link ObservabilityAnalysis} which islands of
+ * the network they determine, hands the minimization over each island to a {@link WlsSolver}, and
+ * reports the state of the islands that gave one with the accuracy the readings allow.
  *
  * @author Šime Pavlić {@literal <sime.pavlic at kickstage.com>}
  */
@@ -82,7 +84,13 @@ public class WlsStateEstimator {
 
     private final EquationSystem<AcVariableType, AcEquationType> equationSystem;
 
-    private final WlsProblem problem;
+    /** The equation of each reading, in reading order. */
+    private final List<Equation<AcVariableType, AcEquationType>> equations;
+
+    private LfObservability observability;
+
+    /** What the last estimation reports on: the readings and the variables of the islands that hold a state. */
+    private WlsProblem problem;
 
     private Matrix gain;
 
@@ -103,20 +111,14 @@ public class WlsStateEstimator {
         this.equationSystem = new EquationSystem<>(AcEquationType.class, network);
         checkBranchImpedances(network);
 
-        List<Equation<AcVariableType, AcEquationType>> equations = new ArrayList<>(this.measurements.size());
-        double[] values = new double[this.measurements.size()];
-        double[] standardDeviations = new double[values.length];
-        for (int i = 0; i < values.length; i++) {
-            LfMeasurement measurement = this.measurements.get(i);
+        equations = new ArrayList<>(this.measurements.size());
+        for (LfMeasurement measurement : this.measurements) {
             LfElement element = measurement.element();
             AcEquationType type = measurement.type();
             equations.add(equationSystem.getEquation(element.getNum(), type).orElseGet(
                     () -> equationSystem.createEquation(element, type)
                             .addTerms(MeasurementEquations.terms(type, element, equationSystem.getVariableSet()))));
-            values[i] = measurement.valuePu();
-            standardDeviations[i] = measurement.sigmaPu();
         }
-        this.problem = new WlsProblem(network, equationSystem, equations, values, standardDeviations, matrixFactory);
     }
 
     private static void checkBranchImpedances(LfNetwork network) {
@@ -151,41 +153,146 @@ public class WlsStateEstimator {
         return equationSystem.getVariableSet().getVariable(bus.getNum(), type).getRow();
     }
 
+    /**
+     * Which part of the network the readings determine, from where they are. It does not depend
+     * on what they read, so it is worked out once. The critical readings are not part of it, and
+     * {@link ObservabilityAnalysis#analyse(LfNetwork, List, boolean)} gives them.
+     */
+    public LfObservability getObservability() {
+        if (observability == null) {
+            observability = ObservabilityAnalysis.analyse(network, measurements);
+        }
+        return observability;
+    }
+
+    /** The bus of a reading, or an end of its branch, which for a relevant reading lies in the island of the other. */
+    private static LfBus busOf(LfMeasurement measurement) {
+        if (measurement.element() instanceof LfBranch branch) {
+            return branch.getBus1() != null ? branch.getBus1() : branch.getBus2();
+        }
+        return (LfBus) measurement.element();
+    }
+
     /** What the meters are predicted to read at the current state, per unit, in measurement order. */
     public double[] evaluate() {
-        return problem.evaluate();
+        double[] predicted = new double[equations.size()];
+        for (int i = 0; i < predicted.length; i++) {
+            predicted[i] = equations.get(i).eval();
+        }
+        return predicted;
     }
 
     public WlsResult estimate() {
         return estimate(new WlsParameters());
     }
 
-    /** Starts from a flat profile unless {@link #init} set another start. */
+    /** Estimates the observable islands, which is the whole network where the readings determine all of it. */
     public WlsResult estimate(WlsParameters parameters) {
+        return estimate(parameters, UnobservablePolicy.ESTIMATE_OBSERVABLE_ISLANDS);
+    }
+
+    /**
+     * Starts from a flat profile unless {@link #init} set another start. Each observable island is
+     * solved on its own, so one that gives no estimate does not take the others with it.
+     *
+     * @param parameters the settings of the iteration, applied to each island
+     * @param policy     what to do where the readings leave part of the network undetermined
+     * @return the estimate, which covers the islands that hold a state
+     * @throws PowsyblException if the network is not fully observable and the policy is to refuse
+     */
+    public WlsResult estimate(WlsParameters parameters, UnobservablePolicy policy) {
         Objects.requireNonNull(parameters);
+        Objects.requireNonNull(policy);
         gain = null;
+        LfObservability observed = getObservability();
+        boolean whole = observed.isFullyObservable();
+        if (!whole && policy == UnobservablePolicy.THROW) {
+            throw new PowsyblException(observed.describe());
+        }
         if (equationSystem.getStateVector().get() == null) {
             init(new UniformValueVoltageInitializer());
         }
-        if (problem.getUnknownCount() == 0) {
-            return buildResult(WlsResult.Status.UNOBSERVABLE,
-                    "No reading depends on the state of the network, so there is nothing to estimate", 0, null, null);
-        }
-        Optional<LfBus> unpinned = problem.findBusWithUnpinnedAngle();
-        if (unpinned.isPresent()) {
-            return buildResult(WlsResult.Status.UNOBSERVABLE, "No reading ties the voltage angle at bus "
-                    + unpinned.get().getId() + " to an angle reference bus, so it is determined only up to an"
-                    + " arbitrary shift", 0, null, null);
+        List<LfObservability.Island> islands = whole || policy == UnobservablePolicy.ESTIMATE_OBSERVABLE_ISLANDS
+                ? observed.getIslands().stream().filter(island -> island.status() == LfObservability.IslandStatus.OBSERVABLE).toList()
+                : List.of();
+        boolean[] kept = new boolean[observed.getIslands().size() + 1];
+        if (islands.isEmpty()) {
+            problem = formulate(kept);
+            return buildResult(WlsResult.Status.UNOBSERVABLE, observed.describe(), List.of(), null, null);
         }
 
         try (JacobianMatrix<AcVariableType, AcEquationType> jacobian =
                      new JacobianMatrix<>(equationSystem, matrixFactory)) {
-            WlsSolver solver = solverFactory.create(problem, jacobian, parameters);
-            WlsSolverResult solved = solver.run();
-            // the solver's last linearization is one step behind the final state and may have left readings out
+            List<WlsResult.IslandResult> islandResults = new ArrayList<>(islands.size());
+            for (LfObservability.Island island : islands) {
+                WlsResult.IslandResult islandResult = estimateIsland(island, jacobian, parameters);
+                islandResults.add(islandResult);
+                kept[island.number()] = holdsAState(islandResult.status());
+            }
+            problem = formulate(kept);
+            WlsResult.Status status = statusOf(islandResults);
+            String statusText = describe(islandResults);
+            if (problem.getUnknownCount() == 0) {
+                return buildResult(status, statusText, islandResults, null, null);
+            }
+            // a solver's last linearization is one step behind the final state and may have left readings out
             WlsProblem.ScaledJacobian linearization = problem.scaleJacobian(jacobian.getMatrix(), true);
-            return buildResultWithAccuracy(solver, solved, linearization);
+            if (!linearization.finite()) {
+                return buildResult(status, statusText, islandResults, null, null);
+            }
+            // a dense LU decomposes lazily, so a singular gain can also throw from the solves inside
+            try (GainFactorization factorization = solverFactory.create(problem, jacobian, parameters).factorizeGain(linearization.matrix())) {
+                gain = factorization.getGainMatrix();
+                return buildResult(status, statusText, islandResults, factorization, linearization.matrix());
+            } catch (MatrixException e) {
+                LOGGER.debug("Gain matrix of network {} could not be factorized, so the estimate carries"
+                        + " no accuracy: {}", network, e.getMessage());
+                return buildResult(status, statusText, islandResults, null, null);
+            }
         }
+    }
+
+    /** Runs the solver on one island, and puts the state back where it started when that gives no estimate. */
+    private WlsResult.IslandResult estimateIsland(LfObservability.Island island, JacobianMatrix<AcVariableType, AcEquationType> jacobian,
+                                                  WlsParameters parameters) {
+        boolean[] alone = new boolean[observability.getIslands().size() + 1];
+        alone[island.number()] = true;
+        double[] start = equationSystem.getStateVector().get().clone();
+        WlsSolverResult solved = solverFactory.create(formulate(alone), jacobian, parameters).run();
+        WlsResult.Status status = statusOf(solved.status());
+        // the analysis already vouched for the placement, so a singular gain matrix here is a matter of numbers
+        String statusText = solved.status() == WlsSolverStatus.SINGULAR_GAIN_MATRIX
+                ? solved.statusText() + ". Where the readings are does determine this island, so the cause is numerical"
+                : solved.statusText();
+        if (!holdsAState(status)) {
+            equationSystem.getStateVector().set(start);
+        }
+        return new WlsResult.IslandResult(island.number(), status, statusText, solved.iterations());
+    }
+
+    /**
+     * The problem over some of the observable islands: the readings relevant to them, and the
+     * voltages of their buses less one angle each.
+     *
+     * @param solved per island number, whether the island takes part
+     * @return the problem, which holds nothing where no island takes part
+     */
+    private WlsProblem formulate(boolean[] solved) {
+        double[] values = new double[measurements.size()];
+        double[] standardDeviations = new double[values.length];
+        boolean[] included = new boolean[values.length];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = measurements.get(i).valuePu();
+            standardDeviations[i] = measurements.get(i).sigmaPu();
+            included[i] = observability.isRelevant(i) && solved[observability.observableIsland(busOf(measurements.get(i)))];
+        }
+        boolean[] unknown = new boolean[equationSystem.getIndex().getRowCount()];
+        for (Variable<AcVariableType> variable : equationSystem.getIndex().getSortedVariablesToFind()) {
+            LfBus bus = network.getBus(variable.getElementNum());
+            boolean pinned = variable.getType() == AcVariableType.BUS_PHI && observability.isReference(bus);
+            unknown[variable.getRow()] = solved[observability.observableIsland(bus)] && !pinned;
+        }
+        return new WlsProblem(equationSystem, equations, values, standardDeviations, included, unknown, matrixFactory);
     }
 
     private static WlsResult.Status statusOf(WlsSolverStatus status) {
@@ -197,27 +304,50 @@ public class WlsStateEstimator {
         };
     }
 
-    /** Accuracies are {@code NaN} and residuals untestable when the gain matrix cannot be factorized. */
-    private WlsResult buildResultWithAccuracy(WlsSolver solver, WlsSolverResult solved,
-                                              WlsProblem.ScaledJacobian linearization) {
-        WlsResult.Status status = statusOf(solved.status());
-        if (!linearization.finite()) {
-            return buildResult(status, solved.statusText(), solved.iterations(), null, null);
-        }
-        // a dense LU decomposes lazily, so a singular gain can also throw from the solves inside
-        try (GainFactorization factorization = solver.factorizeGain(linearization.matrix())) {
-            gain = factorization.getGainMatrix();
-            return buildResult(status, solved.statusText(), solved.iterations(), factorization, linearization.matrix());
-        } catch (MatrixException e) {
-            LOGGER.debug("Gain matrix of network {} could not be factorized, so the estimate carries"
-                    + " no accuracy: {}", network, e.getMessage());
-            return buildResult(status, solved.statusText(), solved.iterations(), null, null);
-        }
+    /** Whether an island that ended this way has a state to report: the one it converged on, or the one the cap stopped it at. */
+    private static boolean holdsAState(WlsResult.Status status) {
+        return status == WlsResult.Status.ESTIMATED || status == WlsResult.Status.DID_NOT_CONVERGE;
     }
 
     /**
-     * The gain matrix H^T W H at the final state, over the unknowns only. Null before
-     * {@link #estimate} and where it could not be factorized.
+     * The status of the islands that hold a state, where any does. Otherwise that of the largest
+     * island, which has the most to say about why nothing was estimated.
+     */
+    private WlsResult.Status statusOf(List<WlsResult.IslandResult> islandResults) {
+        if (islandResults.stream().noneMatch(island -> holdsAState(island.status()))) {
+            return largest(islandResults).status();
+        }
+        return islandResults.stream().anyMatch(island -> island.status() == WlsResult.Status.DID_NOT_CONVERGE)
+                ? WlsResult.Status.DID_NOT_CONVERGE
+                : WlsResult.Status.ESTIMATED;
+    }
+
+    /** Names the islands that gave no estimate, and says why the largest of them did not. */
+    private String describe(List<WlsResult.IslandResult> islandResults) {
+        List<WlsResult.IslandResult> leftOut = islandResults.stream().filter(island -> !holdsAState(island.status())).toList();
+        if (leftOut.isEmpty()) {
+            return "";
+        }
+        WlsResult.IslandResult largest = largest(leftOut);
+        if (islandResults.size() == 1) {
+            return largest.statusText();
+        }
+        return leftOut.size() + " of " + islandResults.size() + " observable islands gave no estimate and "
+                + (leftOut.size() == 1 ? "is" : "are") + " left out. The largest, island " + largest.islandNumber() + " with "
+                + busCount(largest) + " buses, ended " + largest.status() + ": " + largest.statusText();
+    }
+
+    private WlsResult.IslandResult largest(List<WlsResult.IslandResult> islandResults) {
+        return Collections.max(islandResults, Comparator.comparingInt(this::busCount));
+    }
+
+    private int busCount(WlsResult.IslandResult islandResult) {
+        return observability.getIslands().get(islandResult.islandNumber() - 1).busIds().size();
+    }
+
+    /**
+     * The gain matrix H^T W H at the final state, over the unknowns of the islands that hold a
+     * state. Null before {@link #estimate}, where no island does and where it could not be factorized.
      */
     public Matrix getGainMatrix() {
         return gain;
@@ -269,27 +399,37 @@ public class WlsStateEstimator {
 
     /**
      * The state is in per unit and radians indexed by the equation system; the result is in the
-     * units and identifiers IIDM uses.
+     * units and identifiers IIDM uses. It covers the islands that hold a state: their buses, the
+     * branches inside one of them and the readings that took part. Accuracies are {@code NaN} and
+     * residuals untestable without a factorized gain matrix.
      */
-    private WlsResult buildResult(WlsResult.Status status, String statusText, int iteration,
+    private WlsResult buildResult(WlsResult.Status status, String statusText, List<WlsResult.IslandResult> islandResults,
                                   GainFactorization factorization, Matrix scaledJacobian) {
         double[] x = equationSystem.getStateVector().get();
         double[] variance = estimateVariances(factorization);
 
-        List<WlsResult.BusResult> busResults = new ArrayList<>(network.getBuses().size());
+        List<WlsResult.BusResult> busResults = new ArrayList<>();
+        List<String> referenceBusIds = new ArrayList<>();
         for (LfBus bus : network.getBuses()) {
+            if (!isReported(bus)) {
+                continue;
+            }
             int v = row(bus, AcVariableType.BUS_V);
             int phi = row(bus, AcVariableType.BUS_PHI);
             busResults.add(new WlsResult.BusResult(bus.getId(), bus.getVoltageLevelId(),
-                    value(x, v) * bus.getNominalV(),
-                    Math.toDegrees(value(x, phi)),
+                    x[v] * bus.getNominalV(),
+                    // no reading involves the angle of a bus that is an island by itself, and its own reference
+                    phi >= 0 ? Math.toDegrees(x[phi]) : 0,
                     standardDeviation(variance, v) * bus.getNominalV(),
                     Math.toDegrees(standardDeviation(variance, phi))));
+            if (observability.isReference(bus)) {
+                referenceBusIds.add(bus.getId());
+            }
         }
 
         List<WlsResult.BranchResult> branchResults = new ArrayList<>();
         for (LfBranch branch : network.getBranches()) {
-            if (branch.getBus1() != null && branch.getBus2() != null) {
+            if (observability.isObservable(branch) && isReported(branch.getBus1())) {
                 branchResults.add(new WlsResult.BranchResult(branch.getId(),
                         flow(branch, AcEquationType.BRANCH_TARGET_P1), flow(branch, AcEquationType.BRANCH_TARGET_Q1),
                         flow(branch, AcEquationType.BRANCH_TARGET_P2), flow(branch, AcEquationType.BRANCH_TARGET_Q2)));
@@ -302,26 +442,21 @@ public class WlsStateEstimator {
             objective += measurementResult.weightedSquaredResidual();
         }
 
-        return new WlsResult(status, statusText, iteration, referenceBusIds(), objective,
-                measurements.size() - problem.getUnknownCount(), busResults, branchResults, measurementResults);
+        int iterations = islandResults.stream().mapToInt(WlsResult.IslandResult::iterationCount).max().orElse(0);
+        return new WlsResult(status, statusText, iterations, referenceBusIds, objective,
+                problem.getReadingCount() - problem.getUnknownCount(), observability, islandResults, busResults, branchResults,
+                measurementResults);
     }
 
-    private static double value(double[] x, int row) {
-        return row >= 0 ? x[row] : Double.NaN;
+    /** Whether the bus lies in an island that holds a state, which is where its voltage is an unknown. */
+    private boolean isReported(LfBus bus) {
+        return problem.getGainColumn(row(bus, AcVariableType.BUS_V)) >= 0;
     }
 
     /** {@code NaN} where the quantity is not an unknown, which is what a fixed angle is. */
     private double standardDeviation(double[] variance, int stateRow) {
         int column = problem.getGainColumn(stateRow);
         return column < 0 ? Double.NaN : Math.sqrt(variance[column]);
-    }
-
-    /** One per synchronous component. */
-    private List<String> referenceBusIds() {
-        return network.getBuses().stream()
-                .filter(LfBus::isReference)
-                .map(LfBus::getId)
-                .toList();
     }
 
     /** One branch flow at the estimated state, in MW or MVar. */
@@ -347,6 +482,9 @@ public class WlsStateEstimator {
         double[] estimated = problem.evaluate();
         List<WlsResult.MeasurementResult> results = new ArrayList<>(measurements.size());
         for (int i = 0; i < measurements.size(); i++) {
+            if (!problem.takesPart(i)) {
+                continue;
+            }
             LfMeasurement measurement = measurements.get(i);
             double variance = measurement.sigmaPu() * measurement.sigmaPu();
             double residualVariance = variance - propagated[problem.getEquationColumn(i)];
@@ -356,7 +494,7 @@ public class WlsStateEstimator {
             boolean unknown = Double.isNaN(redundancy);
             double unit = unitFactor(measurement);
             double residualPu = measurement.valuePu() - estimated[i];
-            results.add(new WlsResult.MeasurementResult(
+            results.add(new WlsResult.MeasurementResult(i,
                     measurement.element().getId(), measurement.type(), measurement.sourceMeasurementIds(),
                     measurement.valuePu() * unit,
                     estimated[i] * unit,

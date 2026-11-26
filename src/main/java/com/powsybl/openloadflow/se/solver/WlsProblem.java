@@ -7,21 +7,15 @@
  */
 package com.powsybl.openloadflow.se.solver;
 
-import com.powsybl.commons.PowsyblException;
 import com.powsybl.math.matrix.Matrix;
 import com.powsybl.math.matrix.MatrixFactory;
 import com.powsybl.openloadflow.ac.equations.AcEquationType;
 import com.powsybl.openloadflow.ac.equations.AcVariableType;
 import com.powsybl.openloadflow.equations.Equation;
 import com.powsybl.openloadflow.equations.EquationSystem;
-import com.powsybl.openloadflow.equations.Variable;
-import com.powsybl.openloadflow.network.LfBus;
-import com.powsybl.openloadflow.network.LfNetwork;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * The weighted least squares problem a {@link WlsSolver} works on: the measurement model h(x),
@@ -29,7 +23,9 @@ import java.util.Optional;
  *
  * <p>h lives in the load flow's {@code EquationSystem}, keyed on {@code AcEquationType}. Two
  * readings of the same quantity share an equation and a row of H but keep their own residuals.
- * The angle of each reference bus is not an unknown.</p>
+ * The equation system may hold more than is solved for: a reading can be left out, and a state
+ * variable held where it is, which is what the angle of a reference bus is and every variable of a
+ * bus the readings do not determine.</p>
  *
  * @author Šime Pavlić {@literal <sime.pavlic at kickstage.com>}
  */
@@ -42,8 +38,6 @@ public final class WlsProblem {
     public record ScaledJacobian(Matrix matrix, boolean finite) {
     }
 
-    private final LfNetwork network;
-
     private final EquationSystem<AcVariableType, AcEquationType> equationSystem;
 
     /** The equation of each reading, in reading order; two readings of one quantity share it. */
@@ -51,7 +45,10 @@ public final class WlsProblem {
 
     private final double[] values;
 
+    /** Zero for a reading that is left out, which takes it out of every sum below. */
     private final double[] weights;
+
+    private final int readingCount;
 
     private final MatrixFactory matrixFactory;
 
@@ -67,28 +64,36 @@ public final class WlsProblem {
     private final int unknownCount;
 
     /**
-     * @param network            the network the equations are written on
      * @param equationSystem     the measurement model
      * @param equations          the equation of each reading, in reading order
      * @param values             what each reading says, per unit
      * @param standardDeviations the standard deviation of each reading, per unit
+     * @param included           per reading, whether it takes part
+     * @param unknown            per state row, whether the variable is solved for
      * @param matrixFactory      creates the matrices handed to a solver
      */
-    public WlsProblem(LfNetwork network, EquationSystem<AcVariableType, AcEquationType> equationSystem,
+    public WlsProblem(EquationSystem<AcVariableType, AcEquationType> equationSystem,
                       List<Equation<AcVariableType, AcEquationType>> equations, double[] values,
-                      double[] standardDeviations, MatrixFactory matrixFactory) {
-        this.network = Objects.requireNonNull(network);
+                      double[] standardDeviations, boolean[] included, boolean[] unknown, MatrixFactory matrixFactory) {
         this.equationSystem = Objects.requireNonNull(equationSystem);
         this.equations = List.copyOf(equations);
         this.values = values.clone();
         this.matrixFactory = Objects.requireNonNull(matrixFactory);
-        if (values.length != equations.size() || standardDeviations.length != equations.size()) {
-            throw new IllegalArgumentException("Expected one value and one standard deviation per reading");
+        if (values.length != equations.size() || standardDeviations.length != equations.size() || included.length != equations.size()) {
+            throw new IllegalArgumentException("Expected one value, one standard deviation and one flag per reading");
+        }
+        if (unknown.length != equationSystem.getIndex().getRowCount()) {
+            throw new IllegalArgumentException("Expected one flag per state variable");
         }
         weights = new double[values.length];
+        int count = 0;
         for (int i = 0; i < weights.length; i++) {
-            weights[i] = 1 / (standardDeviations[i] * standardDeviations[i]);
+            if (included[i]) {
+                weights[i] = 1 / (standardDeviations[i] * standardDeviations[i]);
+                count++;
+            }
         }
+        readingCount = count;
 
         // readings sharing a row of H add their weights
         int equationCount = equationSystem.getIndex().getColumnCount();
@@ -104,47 +109,22 @@ public final class WlsProblem {
             sqrtWeight[column] = Math.sqrt(sqrtWeight[column]);
         }
 
-        rowToColumn = indexUnknowns();
-        unknownCount = (int) Arrays.stream(rowToColumn).filter(column -> column >= 0).count();
-    }
-
-    /**
-     * Gives every unknown a gain column. Only angle differences are physical, so one angle per
-     * synchronous component is held fixed. Those are exactly the buses the network marks as
-     * reference, the same ones the AC load flow pins, so the estimator inherits its angle origin
-     * rather than inventing one.
-     */
-    private int[] indexUnknowns() {
-        int rowCount = equationSystem.getIndex().getRowCount();
-        boolean[] fixed = new boolean[rowCount];
-        int referenceCount = 0;
-        for (LfBus bus : network.getBuses()) {
-            if (bus.isReference()) {
-                referenceCount++;
-                int row = angleRow(bus);
-                if (row >= 0) {
-                    fixed[row] = true;
-                }
-            }
-        }
-        if (referenceCount == 0) {
-            throw new PowsyblException("No angle reference bus in network " + network
-                    + ": the estimate would be determined only up to an arbitrary angle shift");
-        }
-        int[] columns = new int[rowCount];
+        rowToColumn = new int[unknown.length];
         int next = 0;
-        for (int row = 0; row < rowCount; row++) {
-            columns[row] = fixed[row] ? -1 : next++;
+        for (int row = 0; row < unknown.length; row++) {
+            rowToColumn[row] = unknown[row] ? next++ : -1;
         }
-        return columns;
+        unknownCount = next;
     }
 
-    private int angleRow(LfBus bus) {
-        return equationSystem.getVariableSet().getVariable(bus.getNum(), AcVariableType.BUS_PHI).getRow();
-    }
-
+    /** The readings that take part. */
     public int getReadingCount() {
-        return values.length;
+        return readingCount;
+    }
+
+    /** Whether this reading takes part. */
+    public boolean takesPart(int reading) {
+        return weights[reading] > 0;
     }
 
     /** The measured quantities, which are fewer than the readings where two readings share one. */
@@ -161,7 +141,7 @@ public final class WlsProblem {
         return equations.get(reading).getColumn();
     }
 
-    /** The summed weight of every reading of the quantity in that column. */
+    /** The summed weight of every reading of the quantity in that column that takes part. */
     public double getEquationWeight(int equationColumn) {
         return sqrtWeight[equationColumn] * sqrtWeight[equationColumn];
     }
@@ -180,11 +160,16 @@ public final class WlsProblem {
         return h;
     }
 
-    /** What each meter reads less what the current state predicts, per unit, in reading order. */
+    /**
+     * What each meter reads less what the current state predicts, per unit, in reading order. Zero
+     * for a reading that is left out: the state it depends on is not solved for and may hold anything.
+     */
     public double[] residuals() {
-        double[] residuals = evaluate();
+        double[] residuals = new double[equations.size()];
         for (int i = 0; i < residuals.length; i++) {
-            residuals[i] = values[i] - residuals[i];
+            if (takesPart(i)) {
+                residuals[i] = values[i] - equations.get(i).eval();
+            }
         }
         return residuals;
     }
@@ -205,7 +190,7 @@ public final class WlsProblem {
      *
      * @param transposedJacobian H^T, as {@code JacobianMatrix} holds it
      * @param withCurrents       whether current magnitude readings take part; their columns are
-     *                           left empty otherwise
+     *                           left empty otherwise, as are those of the readings left out
      * @return the scaled matrix and whether every derivative in it was a finite number
      */
     public ScaledJacobian scaleJacobian(Matrix transposedJacobian, boolean withCurrents) {
@@ -214,7 +199,7 @@ public final class WlsProblem {
         boolean[] finite = {true};
         transposedJacobian.iterateNonZeroValue((row, column, value) -> {
             int gainColumn = rowToColumn[row];
-            if (gainColumn >= 0 && (withCurrents || !current[column])) {
+            if (gainColumn >= 0 && sqrtWeight[column] > 0 && (withCurrents || !current[column])) {
                 finite[0] &= Double.isFinite(value);
                 // set, not add: only set fills in the start of a skipped (empty) column
                 scaled.set(gainColumn, column, value * sqrtWeight[column]);
@@ -233,7 +218,9 @@ public final class WlsProblem {
             residualPerQuantity[equations.get(i).getColumn()] += weights[i] * residuals[i];
         }
         for (int column = 0; column < residualPerQuantity.length; column++) {
-            residualPerQuantity[column] /= sqrtWeight[column];
+            if (sqrtWeight[column] > 0) {
+                residualPerQuantity[column] /= sqrtWeight[column];
+            }
         }
         double[] projection = new double[unknownCount];
         scaledJacobian.iterateNonZeroValue((row, column, value) ->
@@ -250,44 +237,5 @@ public final class WlsProblem {
             }
         }
         equationSystem.getStateVector().set(x);
-    }
-
-    /**
-     * A bus whose angle is an unknown that no reading ties to a reference bus. Readings couple the
-     * buses whose variables they share. A coupled group without a reference bus can shift all its
-     * angles together and change no reading, and a numerical decomposition does not reliably
-     * refuse the singular gain matrix that makes.
-     */
-    public Optional<LfBus> findBusWithUnpinnedAngle() {
-        int[] group = new int[network.getBuses().size()];
-        Arrays.setAll(group, i -> i);
-        for (Equation<AcVariableType, AcEquationType> equation : equations) {
-            int first = -1;
-            for (Variable<AcVariableType> variable : equation.getTermsByVariable().keySet()) {
-                int bus = groupOf(group, variable.getElementNum());
-                if (first < 0) {
-                    first = bus;
-                } else {
-                    group[bus] = first;
-                }
-            }
-        }
-        boolean[] pinned = new boolean[group.length];
-        for (LfBus bus : network.getBuses()) {
-            if (bus.isReference() && angleRow(bus) >= 0) {
-                pinned[groupOf(group, bus.getNum())] = true;
-            }
-        }
-        return network.getBuses().stream()
-                .filter(bus -> angleRow(bus) >= 0 && !pinned[groupOf(group, bus.getNum())])
-                .findFirst();
-    }
-
-    private static int groupOf(int[] group, int bus) {
-        int root = bus;
-        while (group[root] != root) {
-            root = group[root];
-        }
-        return root;
     }
 }

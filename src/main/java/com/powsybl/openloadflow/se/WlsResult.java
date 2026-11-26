@@ -26,13 +26,20 @@ import java.util.Objects;
  */
 public final class WlsResult {
 
-    /** Mirrors {@code StateEstimationResult.ComponentResult.Status}. */
+    /**
+     * Mirrors {@code StateEstimationResult.ComponentResult.Status}. It is how one island ended, and
+     * how the estimation as a whole did: by the islands that hold a state where any does, and
+     * otherwise by the largest island.
+     */
     public enum Status {
         /** The measurements determined the state and the iteration met the tolerance. */
         ESTIMATED,
-        /** The gain matrix is singular: the measurements leave the state undetermined. */
+        /**
+         * The measurements leave the state undetermined: nothing of the network is observable, or
+         * it is so only in part and was not to be estimated in part, or the gain matrix is singular.
+         */
         UNOBSERVABLE,
-        /** The iteration reached its cap with the fit still improving. */
+        /** The iteration reached its cap with the fit still improving, and the state is where it stopped. */
         DID_NOT_CONVERGE,
         /** The estimation could not be carried out, for instance because the iteration diverged. */
         FAILED
@@ -50,6 +57,10 @@ public final class WlsResult {
 
     private final int degreesOfFreedom;
 
+    private final LfObservability observability;
+
+    private final List<IslandResult> islandResults;
+
     private final List<BusResult> busResults;
 
     private final List<BranchResult> branchResults;
@@ -57,25 +68,30 @@ public final class WlsResult {
     private final List<MeasurementResult> measurementResults;
 
     /**
-     * @param status whether the iteration converged
+     * @param status how the estimation ended
      * @param statusText text explaining the status, empty when there is nothing to add
-     * @param iterationCount how many iterations were run
-     * @param referenceBusIds the buses whose angles were held fixed, one per synchronous component
+     * @param iterationCount the most iterations any island took
+     * @param referenceBusIds the buses whose angles were held fixed, one per island that holds a state
      * @param objectiveFunctionValue the weighted sum of squared residuals at the solution
-     * @param degreesOfFreedom the readings in excess of the unknowns
-     * @param busResults the estimated state, one entry per bus
-     * @param branchResults the flows the state implies, one entry per branch connected at both ends
-     * @param measurementResults one entry per reading, in the order the readings were given
+     * @param degreesOfFreedom the readings that took part in excess of the unknowns
+     * @param observability which part of the network the readings determine
+     * @param islandResults how each observable island ended, in the order of the islands
+     * @param busResults the estimated state, one entry per bus of an island that holds a state
+     * @param branchResults the flows the state implies, one entry per branch inside such an island
+     * @param measurementResults one entry per reading that took part, in the order the readings were given
      */
     public WlsResult(Status status, String statusText, int iterationCount, List<String> referenceBusIds,
-                     double objectiveFunctionValue, int degreesOfFreedom, List<BusResult> busResults,
-                     List<BranchResult> branchResults, List<MeasurementResult> measurementResults) {
+                     double objectiveFunctionValue, int degreesOfFreedom, LfObservability observability,
+                     List<IslandResult> islandResults, List<BusResult> busResults, List<BranchResult> branchResults,
+                     List<MeasurementResult> measurementResults) {
         this.status = Objects.requireNonNull(status);
         this.statusText = Objects.requireNonNull(statusText);
         this.iterationCount = iterationCount;
         this.referenceBusIds = List.copyOf(Objects.requireNonNull(referenceBusIds));
         this.objectiveFunctionValue = objectiveFunctionValue;
         this.degreesOfFreedom = degreesOfFreedom;
+        this.observability = Objects.requireNonNull(observability);
+        this.islandResults = List.copyOf(Objects.requireNonNull(islandResults));
         this.busResults = List.copyOf(Objects.requireNonNull(busResults));
         this.branchResults = List.copyOf(Objects.requireNonNull(branchResults));
         this.measurementResults = List.copyOf(Objects.requireNonNull(measurementResults));
@@ -85,7 +101,10 @@ public final class WlsResult {
         return status;
     }
 
-    /** Why the estimation did not succeed; empty when there is nothing to add. */
+    /**
+     * Why the estimation did not succeed, or which islands an estimate leaves out because they
+     * gave none; empty when there is nothing to add.
+     */
     public String getStatusText() {
         return statusText;
     }
@@ -94,13 +113,15 @@ public final class WlsResult {
         return status == Status.ESTIMATED;
     }
 
+    /** The most iterations any island took. */
     public int getIterationCount() {
         return iterationCount;
     }
 
     /**
-     * The buses whose voltage angles were held fixed, one per synchronous component. Only angle
-     * differences are physical, and a DC link leaves two sides with no shared angle origin.
+     * The buses whose voltage angles were held fixed, one per island that holds a state. Only angle
+     * differences are physical, and neither a DC link nor an unobservable branch gives its two
+     * sides a shared angle origin, so angles compare within an island and not across two.
      */
     public List<String> getReferenceBusIds() {
         return referenceBusIds;
@@ -111,27 +132,65 @@ public final class WlsResult {
         return objectiveFunctionValue;
     }
 
-    /** Readings minus unknowns, for the chi-square test. Zero or less leaves nothing to test. */
+    /** The readings that took part minus the unknowns, for the chi-square test. Zero or less leaves nothing to test. */
     public int getDegreesOfFreedom() {
         return degreesOfFreedom;
     }
 
-    /** The estimated state, one entry per bus. */
+    /**
+     * Which part of the network the readings determine, whatever the status: the islands, the
+     * branches left unobservable, and what each reading contributes.
+     */
+    public LfObservability getObservability() {
+        return observability;
+    }
+
+    /**
+     * How each observable island ended, in the order of the islands. Each is solved on its own, so
+     * one can fail where the others are estimated. Empty where no island was solved.
+     */
+    public List<IslandResult> getIslandResults() {
+        return islandResults;
+    }
+
+    /**
+     * The estimated state, one entry per bus of an island that holds a state. Empty when the
+     * estimation ended {@code UNOBSERVABLE} or {@code FAILED}.
+     */
     public List<BusResult> getBusResults() {
         return busResults;
     }
 
-    /** The flows the estimated state implies, one entry per branch connected at both ends. */
+    /** The flows the estimated state implies, one entry per branch with both ends in one island that holds a state. */
     public List<BranchResult> getBranchResults() {
         return branchResults;
     }
 
     /**
-     * What each meter read against what the estimate says it should, one entry per reading, in the
-     * order the readings were given. This is what a bad data detection is run on.
+     * What each meter read against what the estimate says it should, one entry per reading of an
+     * island that holds a state, in the order the readings were given. A reading that took no part
+     * has no entry, so {@link MeasurementResult#readingIndex()} is what pairs an entry with its
+     * reading. This is what a bad data detection is run on.
      */
     public List<MeasurementResult> getMeasurementResults() {
         return measurementResults;
+    }
+
+    /**
+     * How the estimation of one observable island ended. Only an island that ended
+     * {@code ESTIMATED} or {@code DID_NOT_CONVERGE} holds a state, and the results cover those.
+     *
+     * @param islandNumber the island, as {@link LfObservability.Island#number()} numbers it
+     * @param status how the iteration on this island ended
+     * @param statusText text explaining the status, empty when there is nothing to add
+     * @param iterationCount how many iterations were run on this island
+     */
+    public record IslandResult(int islandNumber, Status status, String statusText, int iterationCount) {
+
+        public IslandResult {
+            Objects.requireNonNull(status);
+            Objects.requireNonNull(statusText);
+        }
     }
 
     /**
@@ -184,6 +243,7 @@ public final class WlsResult {
      * from 1, where nothing else measures this quantity's neighborhood and the full error shows
      * up, down to 0, where the estimate reproduces the reading exactly whatever it says.</p>
      *
+     * @param readingIndex the position of the reading in the list the estimator was given
      * @param elementId the identifier of the bus or branch the meter sits on
      * @param type what the meter reads, and at which side for a branch quantity
      * @param sourceMeasurementIds see {@link LfMeasurement#sourceMeasurementIds()}
@@ -198,7 +258,7 @@ public final class WlsResult {
      *                   {@link WlsStateEstimator#MINIMUM_TESTABLE_REDUNDANCY}, or {@code NaN}
      *                   where the gain matrix could not be decomposed
      */
-    public record MeasurementResult(String elementId, AcEquationType type,
+    public record MeasurementResult(int readingIndex, String elementId, AcEquationType type,
                                     List<String> sourceMeasurementIds, double value,
                                     double estimatedValue, double residual, double standardDeviation,
                                     double normalizedResidual, double redundancy) {

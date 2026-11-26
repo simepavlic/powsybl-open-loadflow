@@ -27,7 +27,7 @@ import java.util.Set;
  *
  * @param type     what is measured, and at which side for a branch quantity
  * @param element  the bus or branch the reading is on
- * @param valuePu  the reading, per unit
+ * @param valuePu  the reading, per unit; a finite number
  * @param sigmaPu  the standard deviation of the reading, per unit; strictly positive
  * @param sourceMeasurementIds the IIDM measurements behind this reading; several if they were summed
  *                             or merged, empty for a pseudo-measurement or a measurement without an id
@@ -52,6 +52,9 @@ public record LfMeasurement(AcEquationType type, LfElement element, double value
         }
         if (element.getType() != type.getElementType()) {
             throw new IllegalArgumentException(type + " cannot be measured on " + element.getType() + " " + element.getId());
+        }
+        if (!Double.isFinite(valuePu)) {
+            throw new IllegalArgumentException("LfMeasurement value must be a finite number, was " + valuePu);
         }
         if (sigmaPu <= 0) {
             throw new IllegalArgumentException("LfMeasurement standard deviation must be positive, was " + sigmaPu);
